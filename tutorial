@@ -1,0 +1,283 @@
+```markdown
+# Dokumentasi Lengkap Proyek LKS: TechnoDev Serverless E-Commerce (`us-west-2`)
+
+Dokumen ini disusun sebagai panduan teknis menyeluruh dari awal hingga akhir untuk proyek **TechnoDev Serverless E-Commerce** pada **AWS Academy Learner Lab** di region **`us-west-2`**, menggunakan repository GitHub **`Epithap/devops-learner-lab`**.
+
+Panduan ini ditulis agar pembaca—baik rekan tim, evaluator/juri LKS, maupun kamu sendiri saat mengulang materi—memahami **apa** yang dibangun, **mengapa** keputusan konfigurasi tertentu dipilih, **bagaimana** tiap komponen terhubung, dan **bagaimana** mengatasi error nyata yang muncul selama praktik.
+
+---
+
+## Daftar Isi
+
+1. [Gambaran Umum Proyek & Konteks LKS](#1-gambaran-umum-proyek--konteks-lks)
+2. [Arsitektur Sistem & Diagram Alur Data End-to-End](#2-arsitektur-sistem--diagram-alur-data-end-to-end)
+3. [Tahap 1 — Persiapan Repository GitHub, Branch & Self-Hosted Runner](#3-tahap-1--persiapan-repository-github-branch--self-hosted-runner)
+4. [Tahap 2 — Fondasi Infrastruktur AWS (`us-west-2`)](#4-tahap-2--fondasi-infrastruktur-aws-us-west-2)
+5. [Tahap 3 — Konfigurasi REST API Gateway (`devops-rest-api`)](#5-tahap-3--konfigurasi-rest-api-gateway-devops-rest-api)
+6. [Tahap 4 — Konfigurasi WebSocket API Gateway (`devops-ws-api`)](#6-tahap-4--konfigurasi-websocket-api-gateway-devops-ws-api)
+7. [Tahap 5 — Penyesuaian Frontend & Hosting di Amazon S3](#7-tahap-5--penyesuaian-frontend--hosting-di-amazon-s3)
+8. [Tahap 6 — Pengujian End-to-End (CRUD, Order, Status PUT & WebSocket)](#8-tahap-6--pengujian-end-to-end-crud-order-status-put--websocket)
+9. [Tahap 7 — GitHub Actions, Secrets & Self-Hosted Runner](#9-tahap-7--github-actions-secrets--self-hosted-runner)
+10. [Catatan "Otak-Atik" & Troubleshooting Nyata di Lapangan](#10-catatan-otak-atik--troubleshooting-nyata-di-lapangan)
+11. [Pengelolaan Budget AWS Learner Lab & Penutupan Sesi](#11-pengelolaan-budget-aws-learner-lab--penutupan-sesi)
+12. [Ringkasan Nilai & Endpoint Penting Proyek](#12-ringkasan-nilai--endpoint-penting-proyek)
+
+---
+
+## 1. Gambaran Umum Proyek & Konteks LKS
+
+**TechnoDev** adalah aplikasi *e-commerce* berbasis arsitektur *serverless* dan *event-driven* di AWS. Sistem ini memisahkan lapisan antarmuka pengguna, gerbang API HTTP dan WebSocket, logika bisnis Lambda berbasis container, basis data relasional di dalam VPC, serta pemrosesan pesan/notifikasi.
+
+### Nilai Utama Arsitektur untuk LKS Cloud Computing
+- **Modularitas & Isolasi Fungsi:** Setiap domain fungsional memiliki fungsi Lambda terpisah (`devops-user-api`, `devops-order-api`, `devops-websocket-api`, `devops-notif-worker`), sehingga log dan perubahan kode lebih terarah.
+- **Komunikasi Asinkron & Real-Time:** Operasional pesanan tidak hanya mengandalkan HTTP sinkron, tetapi juga melibatkan antrean/notifikasi (SQS/SNS) serta kanal WebSocket untuk pembaruan real-time.
+- **Adaptasi Lingkungan AWS Academy Learner Lab:** Akun lab (`voclabs`) memakai kredensial sementara (`AWS_SESSION_TOKEN`), membatasi sebagian layanan/fitur (seperti `Access denied` pada AWS Amplify atau fitur tertentu di SageMaker/DataZone), dan mewajibkan konsistensi region **`us-west-2`**.
+
+---
+
+## 2. Arsitektur Sistem & Diagram Alur Data End-to-End
+
+Seluruh resource utama berada di region **`us-west-2`**:
+
+```text
++-----------------------------------------------------------------------+
+|                       PENGGUNA / BROWSER                              |
++-----------------------------------+-----------------------------------+
+                                    |
+         +--------------------------+--------------------------+
+         | 1. Akses UI Statis                                  | 2. HTTP REST
+         v                                                     v
++---------------------------------+             +---------------------------------+
+| Amazon S3 Static Website        |             | REST API Gateway                |
+| Bucket:                         |             | devops-rest-api (stage: prod)   |
+| devops-frontend-epithap-2026    |             | /products, /users, /orders +    |
+|                                 |             | child {id} (ANY + CORS)         |
++---------------------------------+             +----------------+----------------+
+                                                                 |
+         +--------------------------+----------------------------+
+         | 3. WSS Real-Time         | 4. Lambda Proxy Integration
+         v                          v
++---------------------------------+   +------------------------+------------------------+
+| WebSocket API Gateway           |   | Lambda                 | Lambda                 |
+| devops-ws-api (stage: prod)     |   | devops-user-api        | devops-order-api       |
+| Routes: $connect,$disconnect,  |   +-----------+------------+-----------+------------+
+|         $default                |               |                        |
++----------------+----------------+               +-----------+------------+
+                 |                                          |
+                 v                                          v
++---------------------------------+             +---------------------------------+
+| Lambda: devops-websocket-api    |             | VPC -> RDS PostgreSQL           |
+| Env: WEBSOCKET_API_ENDPOINT     |             | Instance: devops-db             |
+| (tanpa /@connections)           |             | (Products, Users, Orders)       |
++----------------+----------------+             +----------------+----------------+
+                 ^                                           |
+                 |                                           v
+                 +---------------[ SQS / SNS & devops-notif-worker ]----+
+                                  (Pemrosesan event & notifikasi)
+
+```
+
+### Tabel Ringkas Komponen
+
+| Komponen | Nama / Nilai | Fungsi |
+| --- | --- | --- |
+| **Repository GitHub** | `Epithap/devops-learner-lab` | Menyimpan kode `frontend/`, `lambda/`, workflow Actions, dan dokumentasi `tutorial/` |
+| **Self-Hosted Runner** | `devops-runner-02` | Menjalankan job GitHub Actions di lingkungan runner yang terdaftar |
+| **Frontend Hosting** | S3 `devops-frontend-epithap-2026` | Menayangkan `index.html` sebagai situs web statis publik |
+| **REST API** | `devops-rest-api` (`prod`) | Menerima request CRUD & status order lalu meneruskannya ke Lambda |
+| **WebSocket API** | `devops-ws-api` (`prod`) | Menangani koneksi `wss://`, event `$connect`/`$disconnect`/`$default`, dan pesan real-time |
+| **Lambda User** | `devops-user-api` | Menangani endpoint `/users` dan `/users/{id}` |
+| **Lambda Order** | `devops-order-api` | Menangani endpoint `/products`, `/products/{id}`, `/orders`, dan `/orders/{id}` |
+| **Lambda WebSocket** | `devops-websocket-api` | Menangani interaksi WebSocket (`ping`, `get_connections`, manajemen koneksi) |
+| **Lambda Worker** | `devops-notif-worker` | Memproses event/notifikasi terkait pesanan & integrasi endpoint WebSocket |
+| **Database** | RDS PostgreSQL `devops-db` | Menyimpan data produk, user, dan order di dalam VPC |
+| **Messaging** | Amazon SQS & Amazon SNS | Menangani antrean pesan dan aliran notifikasi/event |
+
+---
+
+## 3. Tahap 1 — Persiapan Repository GitHub, Branch & Self-Hosted Runner
+
+### 3.1 Struktur & Branch Utama
+
+* Repository **`Epithap/devops-learner-lab`** menggunakan branch **`main`** sebagai branch utama.
+* Perubahan kode atau dokumentasi dilakukan melalui edit file / Pull Request dan di-merge atau di-commit ke `main`.
+
+### 3.2 Self-Hosted Runner `devops-runner-02`
+
+Runner **`devops-runner-02`** berjalan sebagai layanan sistem (`actions.runner.Epithap-devops-learner-lab.devops-runner-02.service`).
+
+* **Cek status layanan di mesin runner:**
+```bash
+systemctl status actions.runner.Epithap-devops-learner-lab.devops-runner-02.service --no-pager
+
+```
+
+
+* **Pastikan aktif:** Status harus `active (running)` dan terlihat terhubung pada tab **Actions** → **Runners** di GitHub.
+
+---
+
+## 4. Tahap 2 — Fondasi Infrastruktur AWS (`us-west-2`)
+
+1. **Pastikan Region `us-west-2`:** Seluruh layanan (VPC, RDS, SQS, SNS, Lambda, API Gateway, dan S3) harus berada pada region yang sama yaitu **`us-west-2`**.
+2. **Jaringan & Database (`devops-db`):** Pastikan VPC, subnet, security group, dan instance RDS PostgreSQL `devops-db` sudah berstatus `available` serta dapat dijangkau oleh fungsi Lambda di dalam VPC.
+3. **SQS & SNS:** Pastikan queue SQS dan topic SNS sudah tersedia dan terhubung dengan alur event/worker.
+4. **Empat Fungsi Lambda:** Pastikan `devops-user-api`, `devops-order-api`, `devops-websocket-api`, dan `devops-notif-worker` sudah dibuat dan siap menerima event.
+
+---
+
+## 5. Tahap 3 — Konfigurasi REST API Gateway (`devops-rest-api`)
+
+REST API Gateway menghubungkan request HTTP dari frontend ke fungsi Lambda.
+
+### 5.1 Resource, Method & Integrasi
+
+* Buat resource utama: `/products`, `/users`, `/orders`.
+* Di bawah masing-masing resource tersebut, buat resource parameter: **`{id}`** (sehingga terbentuk `/products/{id}`, `/users/{id}`, `/orders/{id}`).
+* Pada resource terkait, buat method **`ANY`** (dengan *Lambda proxy integration* aktif):
+* `/users` dan `/users/{id}` → **`devops-user-api`**
+* `/products`, `/products/{id}`, `/orders`, `/orders/{id}` → **`devops-order-api`**
+
+
+* Aktifkan **CORS** agar browser dari domain S3 tidak terblokir *preflight* (`OPTIONS`) maupun *cross-origin response*.
+
+### 5.2 Kenapa Harus `{id}` (Bukan `{proxy+}`)?
+
+* Pada kode `lambda/order-api/app.py`, ID pesanan dibaca dari `pathParameters` dengan key **`id`** (`path_params.get("id")`).
+* Jika resource memakai `{proxy+}`, key yang dikirim API Gateway adalah `proxy`, bukan `id`. Saat dilakukan update status order (`PUT /orders/{id}`), nilai `order_id` menjadi kosong dan memicu `405 Method PUT not allowed`.
+* **Aturan penting:** Gunakan resource **`{id}`** (bukan `{proxy+}`), lalu klik **Deploy API** ke stage **`prod`**.
+
+---
+
+## 6. Tahap 4 — Konfigurasi WebSocket API Gateway (`devops-ws-api`)
+
+1. Buka **API Gateway** → **Create API** → pilih **WebSocket API** → **Build**.
+2. Isi nama: **`devops-ws-api`**, biarkan *Route selection expression* default (`request.body.action`) → **Next**.
+3. Tambahkan tiga route wajib:
+* `$connect`
+* `$disconnect`
+* `$default`
+
+
+4. Hubungkan ketiganya ke fungsi Lambda **`devops-websocket-api`** (tipe **Lambda**, region **`us-west-2`**).
+5. Buat stage bernama **`prod`** dan deploy.
+6. Catat dua URL dari stage `prod`:
+* **WebSocket URL (klien):** `wss://oaayypqa69.execute-api.us-west-2.amazonaws.com/prod`
+* **Connection Endpoint (backend Lambda):** ambil URL koneksi `prod` **tanpa akhiran `/@connections**`, yaitu `https://oaayypqa69.execute-api.us-west-2.amazonaws.com/prod`.
+
+
+7. Tambahkan environment variable pada Lambda (`devops-websocket-api`, dan `devops-notif-worker` bila dipakai):
+* **Key:** `WEBSOCKET_API_ENDPOINT`
+* **Value:** `https://oaayypqa69.execute-api.us-west-2.amazonaws.com/prod`
+
+
+
+---
+
+## 7. Tahap 5 — Penyesuaian Frontend & Hosting di Amazon S3
+
+### 7.1 Konfigurasi di `frontend/index.html`
+
+* Set default `API_BASE` ke `https://3nlufmfvce.execute-api.us-west-2.amazonaws.com/prod`.
+* Set default `WS_URL` ke `wss://oaayypqa69.execute-api.us-west-2.amazonaws.com/prod`.
+* Jika Cognito belum dipakai saat pengujian, kosongkan `COGNITO_DOMAIN` dan `COGNITO_CLIENT_ID` (`""`) agar langsung masuk ke tampilan dashboard.
+
+### 7.2 Mengapa Pakai S3 Static Website Hosting (Bukan AWS Amplify)?
+
+Di **AWS Academy Learner Lab**, mencoba mengakses/men-deploy lewat **AWS Amplify** dapat menghasilkan **`Access denied`** karena pembatasan izin IAM role lab. Karena frontend berupa file statis `index.html`, **Amazon S3 Static Website Hosting** adalah solusi yang tepat dan didukung penuh.
+
+### 7.3 Langkah Setup S3 Bucket (`devops-frontend-epithap-2026`)
+
+1. Buat bucket **`devops-frontend-epithap-2026`** di region **`us-west-2`**, lalu nonaktifkan *Block all public access* dan konfirmasi.
+2. Di tab **Properties** → **Static website hosting** → **Edit** → **Enable** → isi *Index document* dengan `index.html` → **Save changes**.
+3. Di tab **Permissions** → **Bucket policy** → **Edit**, simpan policy berikut:
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "PublicReadGetObject",
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::devops-frontend-epithap-2026/*"
+    }
+  ]
+}
+
+```
+
+
+4. Upload file `index.html` ke tab **Objects** pada bucket `devops-frontend-epithap-2026`.
+5. Buka URL dari **Bucket website endpoint** (`http://devops-frontend-epithap-2026.s3-website-us-west-2.amazonaws.com`).
+
+---
+
+## 8. Tahap 6 — Pengujian End-to-End (CRUD, Order, Status PUT & WebSocket)
+
+1. **Status Koneksi:** Pastikan HTTP API dan WebSocket (`Connected as admin`) aktif.
+2. **Tab Products:** Pastikan daftar produk dari RDS `devops-db` muncul.
+3. **Tab Users:** Tambah user baru (`+ Add User`) dan pastikan tersimpan serta tampil di tabel.
+4. **Tab Orders:**
+* Buat order baru (`+ Create Order`) dengan user, produk, dan quantity yang valid; pastikan muncul di tabel dengan status awal `pending` serta stok produk berkurang sesuai jumlah order.
+* Ubah status order (`Status` → pilih status baru → `Update`) untuk menguji request `PUT /orders/{id}` dan pastikan status berhasil berubah.
+
+
+5. **Tab Real-Time:** Klik **Ping** (memastikan respons `pong`) dan **Connections** (memastikan daftar koneksi aktif tampil).
+
+---
+
+## 9. Tahap 7 — GitHub Actions, Secrets & Self-Hosted Runner
+
+1. **Ambil Kredensial Sesi Learner Lab:** Pada halaman **AWS Academy Learner Lab**, klik **AWS Details** → **Show** (bagian **AWS CLI**) untuk mendapatkan `aws_access_key_id`, `aws_secret_access_key`, dan `aws_session_token`.
+2. **Simpan ke GitHub Secrets:** Buka repository **`Epithap/devops-learner-lab`** → **Settings** → **Secrets and variables** → **Actions** → **New repository secret**, lalu isi:
+* `AWS_ACCESS_KEY_ID`
+* `AWS_SECRET_ACCESS_KEY`
+* `AWS_SESSION_TOKEN`
+* *(Opsional)* `AWS_REGION` = `us-west-2` *(perhatikan bahwa di AWS Details terkadang tertulis default `us-east-1`, padahal resource proyek ada di `us-west-2`)*.
+
+
+3. **Jalankan Workflow:** Buka tab **Actions**, pilih workflow (misalnya **`Test Runner`**), klik **Run workflow** pada branch **`main`**, dan pastikan eksekusi selesai dengan status sukses (centang hijau).
+
+---
+
+## 10. Catatan "Otak-Atik" & Troubleshooting Nyata di Lapangan
+
+* **`Method PUT not allowed` saat update status order:** Terjadi karena API Gateway memakai `{proxy+}` sehingga `order_id` di `order-api/app.py` tidak terbaca sebagai `id`. Solusinya: ubah menjadi resource **`{id}`**, hubungkan method `ANY` ke Lambda terkait, dan **Deploy API** ke stage `prod`.
+* **Lokasi berkas tidak ditemukan di path awal saat cek lewat Session Manager:** Gunakan `find` atau cek `pwd` dan `ls -la` untuk menemukan lokasi berkas sebenarnya (misalnya `/tmp/devops-official/lambda/order-api/app.py`).
+* **`Access denied` / `AccessDeniedException` di AWS Console:** Umum terjadi pada beberapa layanan/fitur (seperti AWS Amplify atau fitur tertentu di SageMaker/DataZone) karena kebijakan izin Learner Lab (`voclabs`). Gunakan layanan/jalur yang diizinkan di modul.
+* **Error token/kredensial kedaluwarsa (`ExpiredToken` / `InvalidClientTokenId`):** Kredensial sementara Learner Lab habis masa berlakunya; ambil ulang dari **AWS Details** dan perbarui di GitHub Secrets.
+
+---
+
+## 11. Pengelolaan Budget AWS Learner Lab & Penutupan Sesi
+
+* Pantau pemakaian saldo/budget secara rutin pada halaman **AWS Academy Learner Lab**.
+* Perhatikan resource berbiaya yang berjalan selama sesi aktif (seperti EC2, RDS `devops-db`, atau komponen jaringan/compute terkait) dan hentikan/tutup sesi lab sesuai aturan saat tidak digunakan agar kredit lab tidak terkuras percuma.
+
+---
+
+## 12. Ringkasan Nilai & Endpoint Penting Proyek
+
+* **GitHub Repository:** `Epithap/devops-learner-lab` (`main`)
+* **Runner:** `devops-runner-02`
+* **AWS Region:** `us-west-2`
+* **REST API URL:** `https://3nlufmfvce.execute-api.us-west-2.amazonaws.com/prod`
+* **WebSocket WSS URL:** `wss://oaayypqa69.execute-api.us-west-2.amazonaws.com/prod`
+* **WebSocket Connection Endpoint (tanpa `/@connections`):** `https://oaayypqa69.execute-api.us-west-2.amazonaws.com/prod`
+* **S3 Bucket:** `devops-frontend-epithap-2026`
+* **S3 Website Endpoint:** `http://devops-frontend-epithap-2026.s3-website-us-west-2.amazonaws.com`
+* **Lambda Functions:** `devops-user-api`, `devops-order-api`, `devops-websocket-api`, `devops-notif-worker`
+* **RDS Database:** `devops-db`
+
+```
+
+---
+
+### Cara Memasangnya ke `tutorial/README.md`
+1. Buka repository **[Epithap/devops-learner-lab](https://github.com/Epithap/devops-learner-lab)** (branch `main`), lalu buka atau buat file **`tutorial/README.md`**.
+2. Klik ikon pensil (**Edit**) jika file sudah ada (atau **Create new file** jika baru), **Ctrl+A** → **Paste** blok Markdown di atas, lalu klik **Commit changes**.
+
+<FollowUp label="Butuh versi siap salin juga untuk tutorial/cheatsheet.sh?" query="Buatkan 1 file siap salin untuk tutorial/cheatsheet.sh yang selaras dengan README ini."/>
+
+```
